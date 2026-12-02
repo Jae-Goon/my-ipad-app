@@ -1,4 +1,4 @@
-const C='ledger-v33';
+const C='ledger-v34';
 const APP='./jd_ledger.html';
 self.addEventListener('install',event=>event.waitUntil(caches.open(C).then(cache=>cache.addAll([APP,'./manifest.webmanifest','./icon.svg','./icon.png']))));
 self.addEventListener('activate',event=>event.waitUntil((async()=>{const keys=await caches.keys();await Promise.all(keys.filter(key=>key.startsWith('ledger-')&&key!==C).map(key=>caches.delete(key)));await self.clients.claim()})()));
