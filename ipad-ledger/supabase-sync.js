@@ -11,6 +11,18 @@
   const DATABASE_QUOTA_BYTES = 500 * 1024 * 1024;
   const $ = id => document.getElementById(id);
   const copy = value => JSON.parse(JSON.stringify(value));
+  function normalizeMonthKey(value) {
+    const text = String(value ?? '').trim();
+    const match = /^(\d{4})-(\d{1,2})$/.exec(text);
+    if (!match) return text;
+    const month = Number(match[2]);
+    return month >= 1 && month <= 12 ? `${match[1]}-${String(month).padStart(2, '0')}` : text;
+  }
+  function normalizeSavingsMonths(state) {
+    for (const item of state.savingsEntries || []) item.month = normalizeMonthKey(item.month);
+    const invalid = (state.savingsEntries || []).find(item => !/^\d{4}-(0[1-9]|1[0-2])$/.test(String(item.month ?? '')));
+    if (invalid) throw new Error(`저금 기록 월 형식 오류: ${String(invalid.month ?? '(비어 있음)')} (YYYY-MM 형식 필요)`);
+  }
   const marker = id => `ledger-cloud-linked-${id}`;
   const pendingKey = id => `ledger-cloud-pending-${id}`;
 
@@ -48,6 +60,7 @@
   }
   function buildRows(state, userId) {
     normalizeFixed(state);
+    normalizeSavingsMonths(state);
     return {
       expense_entries: (state.entries || []).map(x => ({ id: String(x.id), user_id: userId, expense_date: x.date, amount: Number(x.amount), category: x.category, payment_method: x.paymentMethod || null, spender: x.spender || 'A', memo: x.memo || '', created_ms: Number(x.created) || 0 })),
       savings_entries: (state.savingsEntries || []).map(x => ({ id: String(x.id), user_id: userId, month: x.month, amount: Number(x.amount), category: x.category || '기타', created_ms: Number(x.created) || 0 })),
@@ -232,9 +245,10 @@
       if (!dirty) return;
       status('Supabase 저장 중…', 'busy');
       const current = buildRows(data, owner);
+      localSave();
       await writeDiff(snapshot || Object.fromEntries(TABLES.map(x => [x, []])), current);
       snapshot = current; dirty = false; localStorage.removeItem(pendingKey(owner)); status('Supabase 저장됨', 'ok');
-    }).catch(error => { console.error('Supabase sync failed', error); dirty = true; status('기기에는 저장됨 · 온라인 동기화 대기', 'error'); });
+    }).catch(error => { console.error('Supabase sync failed', error); dirty = true; const detail = String(error?.message || '').startsWith('저금 기록 월 형식 오류:') ? ` · ${error.message}` : ''; status(`기기에는 저장됨${detail || ' · 온라인 동기화 대기'}`, 'error'); });
     return queue;
   }
   function save() { localSave(); return ready && !busy ? sync() : Promise.resolve(); }
