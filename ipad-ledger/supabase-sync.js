@@ -6,7 +6,9 @@
   const TABLES = ['expense_entries', 'savings_entries', 'monthly_amounts', 'fixed_categories', 'fixed_expense_items', 'app_settings'];
   const client = window.supabase?.createClient(URL, KEY, { auth: { persistSession: true, autoRefreshToken: true } });
   let owner = null, ready = false, busy = false, refreshing = false, dirty = false;
+  let usageConfigured = false;
   let snapshot = null, queue = Promise.resolve();
+  const DATABASE_QUOTA_BYTES = 500 * 1024 * 1024;
   const $ = id => document.getElementById(id);
   const copy = value => JSON.parse(JSON.stringify(value));
   const marker = id => `ledger-cloud-linked-${id}`;
@@ -142,6 +144,87 @@
     }
   }
   function localSave() { try { localStorage.setItem('ledger-v1', JSON.stringify(data)); } catch (error) { console.error('Local save failed', error); } }
+  function renderUsage(bytes) {
+    const quotaMB = DATABASE_QUOTA_BYTES / (1024 * 1024);
+    const mb = bytes / (1024 * 1024), percent = Math.min(100, mb / quotaMB * 100);
+    const text = `${mb.toFixed(1)} / ${quotaMB} MB (${Math.floor(percent)}%)`;
+    const small = $('usageSmall'), detail = $('usageDetail'), bar = $('usageBar'), warning = $('usageWarning'), message = $('usageWarningMessage');
+    if (small) small.textContent = text;
+    if (detail) detail.textContent = `현재 ${text}`;
+    if (bar) { bar.style.width = `${percent}%`; bar.dataset.level = percent >= 85 ? 'high' : 'medium'; bar.setAttribute('aria-valuenow', String(Math.floor(percent))); }
+    if (warning && message) {
+      warning.hidden = percent < 60;
+      warning.dataset.level = percent >= 85 ? 'high' : 'medium';
+      message.textContent = percent >= 85
+        ? `데이터베이스가 ${text} 사용 중이에요. JSON 백업을 내려받고 오래된 연도 기록 정리를 검토해 주세요.`
+        : `데이터베이스가 ${text} 사용 중이에요. 미리 JSON 백업을 내려받아 보관해 두세요.`;
+    }
+  }
+  async function refreshUsage() {
+    if (!ready || !client) return null;
+    try {
+      const { data: bytes, error } = await client.rpc('ledger_database_size_bytes');
+      if (error) throw error;
+      if (bytes == null || !Number.isFinite(Number(bytes))) throw new Error('Database usage RPC returned no byte count');
+      renderUsage(Number(bytes));
+      usageConfigured = true;
+      return Number(bytes);
+    } catch (error) {
+      usageConfigured = false;
+      const small = $('usageSmall'), detail = $('usageDetail');
+      if (small) small.textContent = '용량 확인 설정 필요';
+      if (detail) detail.textContent = '용량 확인용 SQL 설정이 필요해요. 안내 파일의 SQL을 Supabase SQL Editor에서 한 번 실행해 주세요.';
+      console.warn('Database usage check is not configured:', error.message);
+      return null;
+    }
+  }
+  async function deleteYear(year) {
+    if (!ready || !owner) throw new Error('Supabase 로그인 상태에서 실행해 주세요.');
+    if (!usageConfigured) throw new Error('먼저 Supabase에 용량·연도 정리 SQL 파일을 실행해 주세요.');
+    if (dirty) { await sync(); if (dirty) throw new Error('미동기화 기록이 있어 삭제를 진행할 수 없어요. 인터넷 연결을 확인해 주세요.'); }
+    const { error } = await client.rpc('ledger_delete_year', { target_year: Number(year) });
+    if (error) throw error;
+    data.entries = (data.entries || []).filter(x => !String(x.date).startsWith(`${year}-`));
+    data.savingsEntries = (data.savingsEntries || []).filter(x => !String(x.month).startsWith(`${year}-`));
+    for (const field of ['monthlySalary', 'monthlyLimit', 'monthlyFixedItems', 'monthlyFixed', 'monthlySavings', 'monthlyUndo']) {
+      for (const key of Object.keys(data[field] || {})) if (key.startsWith(`${year}-`)) delete data[field][key];
+    }
+    snapshot = buildRows(data, owner);
+    localSave(); render();
+    await refreshUsage();
+    status(`${year}년 기록을 정리했어요`, 'ok');
+  }
+  async function restoreYearBackup(backup) {
+    const year = Number(backup?.year), payload = backup?.data;
+    if (backup?.format !== 'ipad-ledger-year-backup' || backup?.formatVersion !== 1 || !Number.isInteger(year) || year < 2000 || year >= new Date().getFullYear()) throw new Error('가계부 연도 백업 파일 형식이 맞지 않거나 지난 연도가 아니에요.');
+    if (!payload || !Array.isArray(payload.expenses) || !Array.isArray(payload.savingsEntries)) throw new Error('백업 파일에 지출 또는 저금 목록이 없어요.');
+    if (dirty) { await sync(); if (dirty) throw new Error('미동기화 기록이 있어 복원을 중단했어요. 연결을 확인해 주세요.'); }
+    const expenseIds = new Set((data.entries || []).map(x => String(x.id)));
+    const savingsIds = new Set((data.savingsEntries || []).map(x => String(x.id)));
+    const expenses = payload.expenses.filter(x => String(x.date || '').startsWith(`${year}-`) && !expenseIds.has(String(x.id)));
+    const savings = payload.savingsEntries.filter(x => String(x.month || '').startsWith(`${year}-`) && !savingsIds.has(String(x.id)));
+    data.fixedCategories ||= [];
+    const categoryIds = new Set(data.fixedCategories.map(x => String(x.id)));
+    for (const item of payload.fixedCategories || []) if (!categoryIds.has(String(item.id))) { data.fixedCategories.push(copy(item)); categoryIds.add(String(item.id)); }
+    data.entries.push(...expenses.map(copy));
+    data.savingsEntries.push(...savings.map(copy));
+    data.monthlySalary ||= {}; data.monthlyLimit ||= {}; data.monthlyFixedItems ||= {}; data.monthlyFixed ||= {}; data.monthlySavings ||= {};
+    for (const [month, amount] of Object.entries(payload.monthlySalary || {})) if (month.startsWith(`${year}-`) && !Object.prototype.hasOwnProperty.call(data.monthlySalary, month)) data.monthlySalary[month] = Number(amount) || 0;
+    for (const [month, amount] of Object.entries(payload.monthlyLimit || {})) if (month.startsWith(`${year}-`) && !Object.prototype.hasOwnProperty.call(data.monthlyLimit, month)) data.monthlyLimit[month] = Number(amount) || 0;
+    for (const [month, items] of Object.entries(payload.monthlyFixedItems || {})) if (month.startsWith(`${year}-`)) {
+      const target = data.monthlyFixedItems[month] ||= [], ids = new Set(target.map(x => String(x.id)));
+      for (const item of items || []) if (!ids.has(String(item.id)) && categoryIds.has(String(item.categoryId))) { target.push(copy(item)); ids.add(String(item.id)); }
+    }
+    data.monthlyFixed = {};
+    for (const [month, items] of Object.entries(data.monthlyFixedItems)) data.monthlyFixed[month] = (items || []).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    data.monthlySavings = {};
+    for (const item of data.savingsEntries) data.monthlySavings[item.month] = (data.monthlySavings[item.month] || 0) + (Number(item.amount) || 0);
+    localSave();
+    await sync();
+    if (dirty) throw new Error('이 기기에는 복원했지만 Supabase 저장은 대기 중이에요. 연결 후 새로고침하세요.');
+    render();
+    return { year, expenses: expenses.length, savings: savings.length };
+  }
   function sync() {
     if (!ready || !owner) return Promise.resolve();
     dirty = true; localStorage.setItem(pendingKey(owner), '1');
@@ -154,7 +237,7 @@
     }).catch(error => { console.error('Supabase sync failed', error); dirty = true; status('기기에는 저장됨 · 온라인 동기화 대기', 'error'); });
     return queue;
   }
-  function save() { localSave(); if (ready && !busy) sync(); }
+  function save() { localSave(); return ready && !busy ? sync() : Promise.resolve(); }
   function backupLocal(userId, state) { try { localStorage.setItem(`ledger-before-supabase-${userId}`, JSON.stringify(state)); } catch (e) { console.warn('Could not save local copy', e); } }
   async function enter(session) {
     if (busy) return;
@@ -180,17 +263,18 @@
       if (merge || JSON.stringify(snapshot) !== JSON.stringify(target)) { dirty = true; await sync(); }
       localStorage.setItem(marker(userId), '1'); showApp(); render(); checkReminder();
       if (!dirty) status('Supabase 연결됨', 'ok');
+      await refreshUsage();
     } catch (error) { console.error('Supabase load failed', error); busy = false; ready = false; showLogin(`연결에 실패했어요: ${errorText(error)}`); }
   }
   async function refresh() {
-    if (!ready || refreshing) return;
+    if (!ready || refreshing) return false;
     refreshing = true;
     try {
       if (dirty) await sync();
-      if (dirty) return;
+      if (dirty) return false;
       status('최신 기록 확인 중…', 'busy');
-      const rows = await readRows(owner); snapshot = canonicalRows(rows, owner); data = stateFromRows(rows, data); localSave(); render(); checkReminder(); status('최신 기록을 불러왔어요', 'ok');
-    } catch (error) { console.error('Supabase refresh failed', error); status(`새로고침 실패 · ${errorText(error)}`, 'error'); }
+      const rows = await readRows(owner); snapshot = canonicalRows(rows, owner); data = stateFromRows(rows, data); localSave(); render(); checkReminder(); status('최신 기록을 불러왔어요', 'ok'); await refreshUsage(); return true;
+    } catch (error) { console.error('Supabase refresh failed', error); status(`새로고침 실패 · ${errorText(error)}`, 'error'); return false; }
     finally { refreshing = false; }
   }
   async function login() {
@@ -218,5 +302,5 @@
     window.addEventListener('online', () => { if (dirty) sync(); });
     document.addEventListener('visibilitychange', () => { if (!document.hidden && ready) refresh(); });
   }
-  window.ledgerSupabase = { init, save, refresh };
+  window.ledgerSupabase = { init, save, refresh, refreshUsage, deleteYear, restoreYearBackup, isUsageConfigured: () => usageConfigured };
 })();
